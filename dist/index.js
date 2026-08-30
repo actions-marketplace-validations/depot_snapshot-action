@@ -22456,6 +22456,13 @@ function getInput(name, options) {
   }
   return val.trim();
 }
+function getMultilineInput(name, options) {
+  const inputs = getInput(name, options).split("\n").filter((x) => x !== "");
+  if (options && options.trimWhitespace === false) {
+    return inputs;
+  }
+  return inputs.map((input) => input.trim());
+}
 function setFailed(message) {
   process.exitCode = ExitCode.Failure;
   error(message);
@@ -22858,29 +22865,179 @@ function _getGlobal(key, defaultValue) {
 // src/index.ts
 var fs3 = __toESM(require("node:fs"));
 var path5 = __toESM(require("node:path"));
+var FW_CFG_PATH = "/sys/firmware/qemu_fw_cfg/by_name/opt/dev.depot/config/raw";
 var client = new HttpClient("depot-snapshot-action");
+async function detectDiskMode() {
+  try {
+    let raw = "";
+    await exec("sudo", ["cat", FW_CFG_PATH], {
+      listeners: { stdout: (data) => raw += data.toString() },
+      silent: true
+    });
+    const config = JSON.parse(raw);
+    if (config.block_disk) return "block";
+    if (config.overlay) return "overlay";
+  } catch (error2) {
+    error(`Failed to detect disk mode, assuming overlay: ${error2}`);
+  }
+  return "overlay";
+}
 async function run() {
   const token = await resolveToken();
-  const image = getInput("image", { required: true });
-  const base = getInput("base");
-  const upper = getInput("upper");
-  const snapshot = getInput("snapshot");
+  const images = resolveImages();
+  const registryArgs = images.flatMap((image) => ["--registry", image]);
   const version = getInput("version");
+  const snapshotFlags = resolveSnapshotFlags();
+  const uploadMode = resolveUploadMode();
+  const uploadModeArgs = uploadMode === "default" ? [] : ["--upload-mode", uploadMode];
+  const maxAge = getInput("max-age");
+  const maskArgs = getMultilineInput("env-mask").flatMap((mask) => ["--mask", mask]);
   setSecret(token);
   const snapshotPath = await group("Installing snapshot tool", () => installSnapshot(version));
   await exec(snapshotPath, ["--version"]);
-  await group("Preparing /rw", async () => {
-    if (fs3.existsSync("/rw")) return;
-    await exec("sudo", ["mkdir", "-p", "/rw"]);
-    await exec("sudo", ["mount", "/dev/vda", "/rw"]);
+  const mode = await group("Detecting disk mode", async () => {
+    const m = await detectDiskMode();
+    info(`Detected disk mode: ${m}`);
+    return m;
   });
-  await group("Creating snapshot", async () => {
-    await exec(
-      "sudo",
-      ["-E", snapshotPath, "compose", "--base", base, "--upper", upper, "--registry", image, "--snapshot", snapshot],
-      { env: { ...process.env, REGISTRY_PASSWORD: token, REGISTRY_USERNAME: "x-token" } }
-    );
-  });
+  if (mode === "overlay") {
+    const base = getInput("base");
+    const upper = getInput("upper");
+    const snapshot = getInput("snapshot");
+    await group("Preparing /rw", async () => {
+      if (fs3.existsSync("/rw")) return;
+      await exec("sudo", ["mkdir", "-p", "/rw"]);
+      await exec("sudo", ["mount", "/dev/vda", "/rw"]);
+    });
+    await group("Creating snapshot", async () => {
+      const args = [
+        "-E",
+        snapshotPath,
+        "compose",
+        ...uploadModeArgs,
+        ...snapshotFlags,
+        "--base",
+        base,
+        "--upper",
+        upper,
+        ...registryArgs,
+        "--snapshot",
+        snapshot
+      ];
+      if (maxAge) args.push("--max-age", maxAge);
+      await exec("sudo", args, {
+        env: { ...process.env, REGISTRY_PASSWORD: token, REGISTRY_USERNAME: "x-token" }
+      });
+    });
+  } else {
+    await group("Creating block snapshot", async () => {
+      const snapshotEnvironment = {
+        ...process.env,
+        REGISTRY_PASSWORD: token,
+        REGISTRY_USERNAME: "x-token",
+        ...process.env.LD_LIBRARY_PATH === void 0 ? {} : { DEPOT_SNAPSHOT_LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH }
+      };
+      const args = [
+        "-E",
+        "/usr/bin/env",
+        `PATH=${process.env.PATH ?? ""}`,
+        snapshotPath,
+        "thin-compose",
+        ...uploadModeArgs,
+        ...snapshotFlags,
+        ...registryArgs,
+        ...maskArgs
+      ];
+      if (maxAge) args.push("--max-age", maxAge);
+      await exec("sudo", args, {
+        env: snapshotEnvironment
+      });
+    });
+  }
+}
+function resolveImages() {
+  const images = getMultilineInput("image", { required: true }).map((image) => image.trim()).filter(Boolean);
+  if (images.length === 0) throw new Error("No image provided. Set the image input to one or more image references.");
+  const refs = images.map(parseImageRef);
+  const first = refs[0];
+  for (const ref of refs.slice(1)) {
+    if (ref.scheme !== first.scheme || ref.host !== first.host || ref.repository !== first.repository) {
+      throw new Error(
+        `The image input supports multi-tag publishing only. All image refs must use the same registry repository; got ${formatImageRepository(
+          first
+        )} and ${formatImageRepository(ref)}.`
+      );
+    }
+  }
+  if (refs.length > 1) info(`Publishing snapshot to ${refs.length} tags in ${formatImageRepository(first)}`);
+  return images;
+}
+function resolveUploadMode() {
+  const uploadMode = getInput("upload-mode") || "oci-x-depot";
+  if (uploadMode === "default" || uploadMode === "oci-out-of-order" || uploadMode === "oci-x-depot") {
+    return uploadMode;
+  }
+  throw new Error(`Invalid upload-mode "${uploadMode}". Expected default, oci-out-of-order, or oci-x-depot.`);
+}
+function parseImageRef(image) {
+  const scheme = image.startsWith("http://") ? "http" : image.startsWith("https://") ? "https" : "https";
+  const rest = image.replace(/^https?:\/\//, "");
+  const slashIndex = rest.indexOf("/");
+  if (slashIndex === -1) throw new Error(`Invalid image ref "${image}": expected registry/repository:tag`);
+  const host = rest.slice(0, slashIndex);
+  const path6 = rest.slice(slashIndex + 1);
+  if (!path6) throw new Error(`Invalid image ref "${image}": repository is empty`);
+  const lastSlash = path6.lastIndexOf("/");
+  const lastColon = path6.lastIndexOf(":");
+  const repository = lastColon > lastSlash ? path6.slice(0, lastColon) : path6;
+  const reference = lastColon > lastSlash ? path6.slice(lastColon + 1) : "latest";
+  if (!repository) throw new Error(`Invalid image ref "${image}": repository is empty`);
+  if (!reference) throw new Error(`Invalid image ref "${image}": tag is empty`);
+  return { scheme, host, repository, reference };
+}
+function formatImageRepository(ref) {
+  return `${ref.scheme}://${ref.host}/${ref.repository}`;
+}
+function resolveSnapshotFlags() {
+  return getMultilineInput("snapshot-flags").flatMap(splitCliArgs);
+}
+function splitCliArgs(input) {
+  const args = [];
+  let current = "";
+  let quote = null;
+  let escaping = false;
+  for (const char of input) {
+    if (escaping) {
+      current += char;
+      escaping = false;
+      continue;
+    }
+    if (char === "\\") {
+      escaping = true;
+      continue;
+    }
+    if (quote) {
+      if (char === quote) quote = null;
+      else current += char;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+    if (/\s/.test(char)) {
+      if (current) {
+        args.push(current);
+        current = "";
+      }
+      continue;
+    }
+    current += char;
+  }
+  if (escaping) current += "\\";
+  if (quote) throw new Error(`Invalid snapshot-flags: unterminated ${quote} quote.`);
+  if (current) args.push(current);
+  return args;
 }
 async function resolveToken() {
   const token = getInput("token") || process.env.DEPOT_SNAPSHOT_TOKEN || process.env.DEPOT_TOKEN;
@@ -22908,7 +23065,7 @@ async function resolveVersion(version) {
   }
   const response = JSON.parse(body);
   if (!response.ok) throw new Error(response.error);
-  const matches = response.url.match(/snapshot\/v(\d+\.\d+\.\d+)/);
+  const matches = response.url.match(/snapshot\/v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\/|$)/);
   const resolvedVersion = matches ? matches[1] : version;
   return { url: response.url, resolvedVersion };
 }

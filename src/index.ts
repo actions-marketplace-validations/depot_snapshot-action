@@ -6,36 +6,222 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 
 type ApiResponse = {ok: true; url: string} | {ok: false; error: string}
+type DiskMode = 'overlay' | 'block'
+type ImageRef = {scheme: string; host: string; repository: string; reference: string}
+type UploadMode = 'default' | 'oci-out-of-order' | 'oci-x-depot'
 
+const FW_CFG_PATH = '/sys/firmware/qemu_fw_cfg/by_name/opt/dev.depot/config/raw'
 const client = new http.HttpClient('depot-snapshot-action')
+
+async function detectDiskMode(): Promise<DiskMode> {
+  try {
+    let raw = ''
+    await exec.exec('sudo', ['cat', FW_CFG_PATH], {
+      listeners: {stdout: (data) => (raw += data.toString())},
+      silent: true,
+    })
+    const config = JSON.parse(raw)
+    if (config.block_disk) return 'block'
+    if (config.overlay) return 'overlay'
+  } catch (error) {
+    core.error(`Failed to detect disk mode, assuming overlay: ${error}`)
+  }
+  return 'overlay'
+}
 
 async function run() {
   const token = await resolveToken()
-  const image = core.getInput('image', {required: true})
-  const base = core.getInput('base')
-  const upper = core.getInput('upper')
-  const snapshot = core.getInput('snapshot')
+  const images = resolveImages()
+  const registryArgs = images.flatMap((image) => ['--registry', image])
   const version = core.getInput('version')
+  const snapshotFlags = resolveSnapshotFlags()
+  const uploadMode = resolveUploadMode()
+  const uploadModeArgs = uploadMode === 'default' ? [] : ['--upload-mode', uploadMode]
+  const maxAge = core.getInput('max-age')
+  const maskArgs = core.getMultilineInput('env-mask').flatMap((mask) => ['--mask', mask])
 
   core.setSecret(token)
 
   const snapshotPath = await core.group('Installing snapshot tool', () => installSnapshot(version))
   await exec.exec(snapshotPath, ['--version'])
 
-  await core.group('Preparing /rw', async () => {
-    if (fs.existsSync('/rw')) return
-
-    await exec.exec('sudo', ['mkdir', '-p', '/rw'])
-    await exec.exec('sudo', ['mount', '/dev/vda', '/rw'])
+  const mode = await core.group('Detecting disk mode', async () => {
+    const m = await detectDiskMode()
+    core.info(`Detected disk mode: ${m}`)
+    return m
   })
 
-  await core.group('Creating snapshot', async () => {
-    await exec.exec(
-      'sudo',
-      ['-E', snapshotPath, 'compose', '--base', base, '--upper', upper, '--registry', image, '--snapshot', snapshot],
-      {env: {...process.env, REGISTRY_PASSWORD: token, REGISTRY_USERNAME: 'x-token'}},
-    )
-  })
+  if (mode === 'overlay') {
+    const base = core.getInput('base')
+    const upper = core.getInput('upper')
+    const snapshot = core.getInput('snapshot')
+
+    await core.group('Preparing /rw', async () => {
+      if (fs.existsSync('/rw')) return
+
+      await exec.exec('sudo', ['mkdir', '-p', '/rw'])
+      await exec.exec('sudo', ['mount', '/dev/vda', '/rw'])
+    })
+
+    await core.group('Creating snapshot', async () => {
+      const args = [
+        '-E',
+        snapshotPath,
+        'compose',
+        ...uploadModeArgs,
+        ...snapshotFlags,
+        '--base',
+        base,
+        '--upper',
+        upper,
+        ...registryArgs,
+        '--snapshot',
+        snapshot,
+      ]
+      if (maxAge) args.push('--max-age', maxAge)
+      await exec.exec('sudo', args, {
+        env: {...process.env, REGISTRY_PASSWORD: token, REGISTRY_USERNAME: 'x-token'},
+      })
+    })
+  } else {
+    await core.group('Creating block snapshot', async () => {
+      // actions/setup-python uses LD_LIBRARY_PATH so its relocatable CPython
+      // can find libpython. Linux removes LD_* variables before the setuid sudo
+      // process starts, so carry it under an inert, masked name for persistence
+      // without exposing privileged child processes to library injection.
+      const snapshotEnvironment = {
+        ...process.env,
+        REGISTRY_PASSWORD: token,
+        REGISTRY_USERNAME: 'x-token',
+        ...(process.env.LD_LIBRARY_PATH === undefined
+          ? {}
+          : {DEPOT_SNAPSHOT_LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH}),
+      }
+      const args = [
+        '-E',
+        '/usr/bin/env',
+        `PATH=${process.env.PATH ?? ''}`,
+        snapshotPath,
+        'thin-compose',
+        ...uploadModeArgs,
+        ...snapshotFlags,
+        ...registryArgs,
+        ...maskArgs,
+      ]
+      if (maxAge) args.push('--max-age', maxAge)
+      await exec.exec('sudo', args, {
+        env: snapshotEnvironment,
+      })
+    })
+  }
+}
+
+function resolveImages(): string[] {
+  const images = core
+    .getMultilineInput('image', {required: true})
+    .map((image) => image.trim())
+    .filter(Boolean)
+  if (images.length === 0) throw new Error('No image provided. Set the image input to one or more image references.')
+
+  const refs = images.map(parseImageRef)
+  const first = refs[0]
+  for (const ref of refs.slice(1)) {
+    if (ref.scheme !== first.scheme || ref.host !== first.host || ref.repository !== first.repository) {
+      throw new Error(
+        `The image input supports multi-tag publishing only. All image refs must use the same registry repository; got ${formatImageRepository(
+          first,
+        )} and ${formatImageRepository(ref)}.`,
+      )
+    }
+  }
+  if (refs.length > 1) core.info(`Publishing snapshot to ${refs.length} tags in ${formatImageRepository(first)}`)
+
+  return images
+}
+
+function resolveUploadMode(): UploadMode {
+  const uploadMode = core.getInput('upload-mode') || 'oci-x-depot'
+
+  if (uploadMode === 'default' || uploadMode === 'oci-out-of-order' || uploadMode === 'oci-x-depot') {
+    return uploadMode
+  }
+
+  throw new Error(`Invalid upload-mode "${uploadMode}". Expected default, oci-out-of-order, or oci-x-depot.`)
+}
+
+function parseImageRef(image: string): ImageRef {
+  const scheme = image.startsWith('http://') ? 'http' : image.startsWith('https://') ? 'https' : 'https'
+  const rest = image.replace(/^https?:\/\//, '')
+  const slashIndex = rest.indexOf('/')
+  if (slashIndex === -1) throw new Error(`Invalid image ref "${image}": expected registry/repository:tag`)
+
+  const host = rest.slice(0, slashIndex)
+  const path = rest.slice(slashIndex + 1)
+  if (!path) throw new Error(`Invalid image ref "${image}": repository is empty`)
+
+  const lastSlash = path.lastIndexOf('/')
+  const lastColon = path.lastIndexOf(':')
+  const repository = lastColon > lastSlash ? path.slice(0, lastColon) : path
+  const reference = lastColon > lastSlash ? path.slice(lastColon + 1) : 'latest'
+  if (!repository) throw new Error(`Invalid image ref "${image}": repository is empty`)
+  if (!reference) throw new Error(`Invalid image ref "${image}": tag is empty`)
+
+  return {scheme, host, repository, reference}
+}
+
+function formatImageRepository(ref: ImageRef): string {
+  return `${ref.scheme}://${ref.host}/${ref.repository}`
+}
+
+function resolveSnapshotFlags(): string[] {
+  return core.getMultilineInput('snapshot-flags').flatMap(splitCliArgs)
+}
+
+function splitCliArgs(input: string): string[] {
+  const args: string[] = []
+  let current = ''
+  let quote: '"' | "'" | null = null
+  let escaping = false
+
+  for (const char of input) {
+    if (escaping) {
+      current += char
+      escaping = false
+      continue
+    }
+
+    if (char === '\\') {
+      escaping = true
+      continue
+    }
+
+    if (quote) {
+      if (char === quote) quote = null
+      else current += char
+      continue
+    }
+
+    if (char === '"' || char === "'") {
+      quote = char
+      continue
+    }
+
+    if (/\s/.test(char)) {
+      if (current) {
+        args.push(current)
+        current = ''
+      }
+      continue
+    }
+
+    current += char
+  }
+
+  if (escaping) current += '\\'
+  if (quote) throw new Error(`Invalid snapshot-flags: unterminated ${quote} quote.`)
+  if (current) args.push(current)
+
+  return args
 }
 
 async function resolveToken(): Promise<string> {
@@ -69,7 +255,7 @@ async function resolveVersion(version: string) {
   const response: ApiResponse = JSON.parse(body)
   if (!response.ok) throw new Error(response.error)
 
-  const matches = response.url.match(/snapshot\/v(\d+\.\d+\.\d+)/)
+  const matches = response.url.match(/snapshot\/v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:\/|$)/)
   const resolvedVersion = matches ? matches[1] : version
   return {url: response.url, resolvedVersion}
 }

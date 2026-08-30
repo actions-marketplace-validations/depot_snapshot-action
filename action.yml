@@ -16,6 +16,7 @@ inputs:
   image:
     description: |-
       Full Depot image reference including organization, repository, and tag.
+      Can be a single ref or a newline-delimited list of refs in the same repository.
       Example: "orgid.registry.depot.dev/repo:tag"
     required: true
   base:
@@ -38,4 +39,23 @@ inputs:
       Version of the snapshot binary to install. If unspecified or set to
       "latest", the latest version will be installed.
     default: latest
+    required: false
+  snapshot-flags:
+    description: |-
+      Additional snapshot command flags for internal diagnostics and experiments.
+    default: ''
+  upload-mode:
+    description: |-
+      Snapshot registry blob upload mode: default, oci-out-of-order, or oci-x-depot.
+    default: oci-x-depot
+    required: false
+  max-age:
+    description: |-
+      Optional tag TTL for the snapshot manifest. Supports s, m, h, and d units,
+      for example "6h", "2d", or "1h30m".
+    default: ''
+  env-mask:
+    description: |-
+      A list of environment variables to exclude from the snapshot.
+    default: ''
     required: false
